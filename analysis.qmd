@@ -1,0 +1,1362 @@
+---
+title: "Structural Breaks and Forecast Accuracy"
+subtitle: "Time Series Modelling of Spain's 016 Helpline Call Volume"
+author: "Mattia Malipiero"
+date: "2026-12-18"
+date-format: "MMMM YYYY"
+lang: en-GB
+format:
+  html:
+    theme: cosmo
+    mainfont: 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+    toc: true
+    toc-depth: 3
+    toc-expand: 2
+    toc-location: left
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: true
+    code-summary: "Show code"
+    code-tools: true
+    embed-resources: true
+    fig-width: 9
+    fig-height: 4.6
+    fig-align: center
+    grid:
+      sidebar-width: 270px
+      body-width: 900px
+      margin-width: 80px
+execute:
+  warning: false
+  message: false
+---
+
+```{=html}
+<style>
+  main p, main li, main .callout { max-width: 46rem; }
+  .table { width: auto; min-width: 55%; font-size: 0.92rem; }
+  .table td, .table th { padding: 0.35rem 0.9rem 0.35rem 0.5rem; }
+  h2 { margin-top: 2.6rem; }
+  .figcap { max-width: none; text-align: center; font-size: 0.9rem; color: #555; margin: 0.2rem 0 1.6rem; }
+  .figcap p { max-width: none; margin: 0; }
+</style>
+```
+
+::: {.callout-note title="About this notebook"}
+This notebook is the code behind the paper of the same title ([paper.pdf](paper.pdf)), a group
+exam paper written in spring 2026 by Giorgio Imbò, Valerio Gatti, Mattia Malipiero and Giada
+Salvato for the Predictive Analytics course of the MSc in Business Administration and Data
+Science at Copenhagen Business School. It follows the paper section by section and reproduces
+its figures, tables and results from the raw data file.
+:::
+
+## Introduction
+
+Violence against women remains a critical public health crisis and a systemic social policy
+challenge. Specialised telephone helplines are a primary gateway to victim support: they lower
+information search costs, signal that state resources are available, and give an immediate
+indicator of help-seeking behaviour. Spain's 016 helpline provides information, legal counsel and
+psychosocial triage nationally. Established under a June 2007 resolution, it originally operated
+only by telephone and was limited to cases of *violencia de género* (intimate partner or
+ex-partner violence).
+
+The service has since changed in ways that matter for forecasting. Following the *Pacto de Estado
+contra la Violencia de Género* (2019), its remit expanded around 2021 to cover all forms of
+violence against women, and from 1 January 2022 the published statistical population of the series
+was redefined accordingly. Overlapping with this, the COVID-19 pandemic delivered a sharp external
+shock in 2020.
+
+For public administrators, accurate demand forecasting supports capacity planning, staffing and
+the timing of public communication campaigns. Pandemic-driven anomalies and institutional changes
+introduce non-monotonic trends, heightened variance and potential structural breaks, and failing
+to model these disruptions risks misspecified models and unreliable forecasts.
+
+We implement, optimise and compare univariate Exponential Smoothing (ETS) and Autoregressive
+Integrated Moving Average (ARIMA) modelling variants to answer two research questions:
+
+1. **RQ1:** How do different time-series forecasting models perform when predicting monthly call
+   volumes for the 016 helpline?
+2. **RQ2:** How do these forecasting models respond to external disruptions and service expansions
+   within this series?
+
+Our main finding is that the best model is not fixed; it shifts with how far the series has moved
+past the structural break. ETS, which adapts quickly, forecasts best while the series is still
+settling, while the seasonal SARIMA overtakes it once the regime stabilises; modelling the break
+as a permanent level shift, by contrast, only worsens accuracy. For forecasting the current
+post-break series we therefore recommend SARIMA, keeping ETS as an adaptive cross-check for any
+future disruption.
+
+```{r}
+#| label: setup
+#| cache: false
+library(fpp3)        # tsibble, fable, feasts, dplyr, tidyr, lubridate, ggplot2
+library(readr)
+library(urca)        # ADF, KPSS and Zivot-Andrews tests
+library(strucchange) # sup-F (QLR) test for a break at an unknown date
+library(gets)        # general-to-specific selection and step indicator saturation
+library(knitr)
+
+if (requireNamespace("ragg", quietly = TRUE)) opts_chunk$set(dev = "ragg_png")
+options(knitr.kable.NA = "")
+invisible(Sys.setlocale("LC_TIME", "C"))  # English month names on every machine
+
+# Number formats used in the text and tables
+num  <- function(x, d = 0) formatC(round(x, d), format = "f", digits = max(d, 0), big.mark = ",")
+sig3 <- function(x) formatC(x, digits = 3, format = "fg", flag = "#")  # three significant digits
+pval <- function(p) ifelse(p < 0.001, "< 0.001", formatC(p, format = "f", digits = 2))
+sci  <- function(p) { e <- floor(log10(p)); sprintf("%.1f × 10<sup>%d</sup>", p / 10^e, e) }
+
+# Colours: one fixed colour per model, used in every figure
+ink  <- "#191919"; ink2 <- "#666666"; hair <- "#e7e7e7"; rule <- "#c2c2c2"; blue <- "#257de0"
+model_cols <- c(sarima = "#257de0", ets = "#f47230", arimax_d1 = "#00b894", arimax_level = "#f2a600")
+
+theme_nb <- function(base_size = 12) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      text = element_text(colour = ink),
+      plot.title = element_text(face = "bold", size = rel(1.05), margin = margin(b = 4)),
+      plot.title.position = "plot",
+      plot.subtitle = element_text(colour = ink2, margin = margin(b = 10)),
+      axis.title = element_text(colour = ink2, size = rel(0.9)),
+      axis.text = element_text(colour = ink2),
+      panel.grid.major = element_line(colour = hair, linewidth = 0.3),
+      panel.grid.major.x = element_blank(),
+      panel.grid.minor = element_blank(),
+      axis.line.x = element_line(colour = rule, linewidth = 0.4),
+      axis.ticks.x = element_line(colour = rule, linewidth = 0.4),
+      legend.position = "top", legend.justification = "left",
+      legend.title = element_text(colour = ink2, size = rel(0.85)),
+      legend.text = element_text(colour = ink2),
+      legend.margin = margin(0, 0, 0, 0), legend.box.spacing = unit(4, "pt"),
+      strip.text = element_text(face = "bold", hjust = 0, colour = ink),
+      plot.margin = margin(10, 16, 8, 10)
+    )
+}
+theme_set(theme_nb())
+
+dir.create("figures", showWarnings = FALSE)
+save_figure <- function(plot, name, height = 4.6) {
+  ggsave(file.path("figures", name), plot, width = 9, height = height, dpi = 200, bg = "white")
+}
+```
+
+## Relevant Work
+
+Previous research on forecasting gender-based violence falls into two categories: temporal
+forecasting and non-temporal risk or spatial mapping. The temporal approach is directly related to
+our work. Sanz-Barbero et al. (2018) used daily univariate ARIMA models on Madrid's 016 helpline
+calls and police reports (2008–2016). Kurniawan et al. (2025) compared monthly ARIMA and SARIMA
+models on violence data in Jakarta over a short one-year horizon that ignored structural breaks.
+Gonzálvez-Gallego et al. (2024) evaluated linear models using fatalities, Google Trends and
+helpline calls in Spain, finding that search trends dominated short horizons while helpline call
+volume was the strongest predictor for one-year forecasts. Other studies apply machine learning
+outside a temporal framework, to individual risk factors (Rahmayani et al., 2024) or to spatial
+prediction (Hernandez-Zetina et al., 2026).
+
+The literature leaves gaps in handling macro-level disruptions and structural breaks. This work
+models the complete national monthly 016 series, compares univariate ETS and (S)ARIMA/ARIMAX
+models with a train/test split and rolling-origin evaluation, and formally tests for and
+incorporates the impacts of both the COVID-19 pandemic and the policy change in 2022 as structural
+changes.
+
+## Dataset Description
+
+The data is retrieved from the Instituto Canario de Estadística (ISTAC), which republishes the
+national 016 call series alongside a Canary Islands territorial breakdown. The underlying registry
+is defined and maintained by the Delegación del Gobierno contra la Violencia de Género
+(Observatorio Estatal de Violencia sobre la Mujer, 2026).
+
+- The unit of analysis is an individual call event. Unique users are not tracked, so repeated
+  calls by the same person are separate entries.
+- The repository records only *llamadas pertinentes* (pertinent calls). Non-pertinent traffic
+  such as commercial queries, misdials or prank calls is excluded, as are interactions routed to
+  external specialised networks.
+- Only the voice telephone channel is captured. WhatsApp (introduced in March 2021) and web chat
+  (introduced in September 2022) are catalogued separately.
+
+```{r}
+#| label: data
+data_file <- "data/dataset-ISTAC_C00054A_000005_1.25_20260517223135.tsv"
+raw <- read_tsv(data_file, col_types = cols(.default = col_character()))
+
+# Intervention dummies used by the models. A step is 1 from its date onwards,
+# a pulse is 1 in a single month.
+add_interventions <- function(df) {
+  df |>
+    mutate(
+      step_2022    = as.numeric(time >= yearmonth("2022 Jan")),
+      peak_aug2016 = as.numeric(time == yearmonth("2016 Aug")),
+      covid_mar20  = as.numeric(time == yearmonth("2020 Mar")),
+      covid_apr20  = as.numeric(time == yearmonth("2020 Apr")),
+      covid_may20  = as.numeric(time == yearmonth("2020 May"))
+    )
+}
+
+# National aggregate (España), total caller category: one row per month
+calls <- raw |>
+  filter(TERRITORIO_CODE == "ES", MEDIDAS_CODE == "LLAMADAS_016", LLAMADA_016_PERSONA_CODE == "_T") |>
+  transmute(time = yearmonth(my(`TIME_PERIOD#es`)), Calls = parse_double(OBS_VALUE)) |>
+  arrange(time) |>
+  as_tsibble(index = time) |>
+  mutate(log_Calls = log(Calls), d_log_Calls = difference(log_Calls), date = as.Date(time)) |>
+  add_interventions()
+```
+
+The raw data comprises `r num(nrow(raw))` rows and `r ncol(raw)` variables, reflecting
+`r n_distinct(raw$TIME_PERIOD_CODE)` monthly periods from `r format(min(calls$time), "%B %Y")` to
+`r format(max(calls$time), "%B %Y")` across `r n_distinct(raw$TERRITORIO_CODE)` territorial units
+and `r n_distinct(raw$LLAMADA_016_PERSONA_CODE)` caller categories. The geographic fields were
+filtered to retain only the national aggregate (España) and the relational fields were restricted
+to the total caller category, giving a continuous univariate series of `r nrow(calls)`
+observations in which each observation is the total monthly volume of national phone
+consultations.
+
+```{r}
+#| label: figure-1
+#| layout-ncol: 2
+#| fig-width: 5.4
+#| fig-height: 4
+#| fig-alt:
+#|   - "Line chart of monthly calls from 2011 to 2026. Calls move between 4,000 and 7,000 a month until 2019, spike in 2016 and in spring 2020, then rise to between 8,000 and 10,500 from 2022."
+#|   - "Seasonal plot with one line per year, calls by month of the year. Most years rise from February to a peak in August and fall towards November. Later years sit higher."
+ggplot(calls, aes(date, Calls)) +
+  geom_line(colour = blue, linewidth = 0.6) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  scale_x_date(date_breaks = "5 years", date_labels = "%Y") +
+  labs(title = "Calls to the 016 helpline in Spain",
+       subtitle = "Total monthly volume", x = NULL, y = "Number of calls")
+
+calls |>
+  as_tibble() |>
+  mutate(year = year(time), month = factor(month.abb[month(time)], levels = month.abb)) |>
+  ggplot(aes(month, Calls, group = year, colour = year)) +
+  geom_line(linewidth = 0.6) +
+  scale_colour_gradient(low = "#c6dbf5", high = "#0d3b7a", breaks = c(2011, 2016, 2021, 2026),
+                        guide = guide_colourbar(barwidth = 9, barheight = 0.5, title.vjust = 1)) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  scale_x_discrete(breaks = month.abb[c(1, 3, 5, 7, 9, 11)]) +
+  labs(title = "Seasonal plot", subtitle = NULL, x = NULL, y = "Number of calls", colour = "Year")
+```
+
+::: figcap
+**Figure 1:** *Time-series plot and Seasonality plot for Monthly Calls to 016 service*
+:::
+
+## Methodology
+
+### Timeseries overview
+
+From an initial inspection, the series displays pronounced annual seasonality together with a
+non-monotonic long-run trajectory and several irregularities that require formal treatment in
+later sections. The seasonal pattern is the most stable feature: call volumes climb from February
+through spring, peak in August, decline into November, and rise briefly during December–January
+before returning to the February low. This shape repeats across years, although the level around
+which it oscillates changes substantially over the sample (Figure 1 and [Appendix A](#appendix-a)).
+
+```{r}
+#| label: plot-overview
+#| fig-alt: "Line chart of monthly calls from 2011 to 2026 with four events marked: a spike in August 2016, the first lockdown in March to May 2020, the widening of the service in March 2021 and the redefinition of the series in January 2022. The last 15 months are shaded as the hold-out."
+marked <- calls |> filter(time %in% yearmonth(c("2016 Aug", "2020 Apr")))
+
+p_overview <- ggplot(calls, aes(date, Calls)) +
+  annotate("rect", xmin = as.Date("2025-01-01"), xmax = max(calls$date), ymin = 0, ymax = Inf,
+           fill = ink, alpha = 0.06) +
+  geom_vline(xintercept = as.Date(c("2021-03-01", "2022-01-01")), colour = ink2,
+             linewidth = 0.5, linetype = "42") +
+  geom_line(colour = blue, linewidth = 0.7) +
+  geom_point(data = marked, shape = 21, fill = blue, colour = "white", stroke = 0.9, size = 2.8) +
+  annotate("text", x = as.Date("2016-05-15"), y = 10250, hjust = 1, vjust = 0.5, size = 3.4,
+           colour = ink2, lineheight = 0.95, label = "Aug 2016\nunexplained spike") +
+  annotate("text", x = as.Date("2020-01-15"), y = 9400, hjust = 1, vjust = 0.5, size = 3.4,
+           colour = ink2, lineheight = 0.95, label = "Mar–May 2020\nfirst lockdown") +
+  annotate("text", x = as.Date("2021-01-15"), y = 1500, hjust = 1, vjust = 0.5, size = 3.4,
+           colour = ink2, lineheight = 0.95, label = "Mar 2021\nservice expanded") +
+  annotate("text", x = as.Date("2022-02-15"), y = 1500, hjust = 0, vjust = 0.5, size = 3.4,
+           colour = ink2, lineheight = 0.95, label = "Jan 2022\nseries redefined") +
+  annotate("text", x = as.Date("2025-08-15"), y = 11400, hjust = 0.5, vjust = 0.5, size = 3.4,
+           colour = ink2, label = "hold-out") +
+  scale_y_continuous(labels = scales::label_comma(), limits = c(0, 12000),
+                     breaks = seq(0, 12000, 2000), expand = c(0, 0)) +
+  scale_x_date(date_breaks = "2 years", date_labels = "%Y", expand = expansion(mult = c(0.01, 0.01))) +
+  labs(title = "Monthly calls to the 016 helpline and the events that shaped the series",
+       subtitle = "Pertinent calls per month, Spain, March 2011 to March 2026", x = NULL, y = NULL)
+
+save_figure(p_overview, "calls-overview.png")
+p_overview
+```
+
+The long-run movement is less regular. Between March 2011 and 2014, monthly volumes hover in a
+relatively low and quiet range. A gradual upward drift then sets in through 2015–2016, followed by
+a marked and short-lived peak well above prior years. The 2018–2019 period stabilises at a level
+higher than the pre-2015 baseline but below that peak. From early 2020 the series shows clear
+disruption: a March–May 2020 spike followed by an extended depression, coinciding with Spain's
+first state of emergency and lockdown beginning 14 March 2020 (Presidency of the Government of
+Spain, 2020). After the start of 2022 the series settles into a persistently higher range, with
+monthly volumes frequently exceeding 9,000 calls and visibly elevated month-to-month variability
+that is sustained through 2025–2026.
+
+This post-2021 movement must be interpreted in light of two related but distinct changes. First,
+the 016 service expanded its operational remit in 2021 to provide information and advice on forms
+of violence against women beyond partner or ex-partner violence. Second, from 1 January 2022 the
+published statistical population of the 016 series changes, as documented in the *XVIII Informe
+Anual del Observatorio Estatal de Violencia sobre la Mujer 2024*: before 2022 the series
+considered only telephone calls concerning violence in the partner or ex-partner context, whereas
+from 1 January 2022 it also includes other forms of violence against women. The January 2022 step
+is therefore treated as a formal statistical-scope break in the published series, not simply as a
+behavioural increase in underlying violence incidence or help-seeking, and the early-2021 movement
+and the January 2022 step are treated as related.
+
+Two other periods warrant flagging. The mid-decade peak is not tied to any administrative change
+in the series and its cause is uncertain; we treat it as an empirically present anomaly to be
+detected by formal break-detection tools. The March–May 2020 disruption is unambiguous in origin
+and is likewise handled through intervention modelling.
+
+### Decomposition
+
+To examine the trend, seasonal and irregular components of the series, we apply STL decomposition
+(Hyndman & Athanasopoulos, 2021). The STL was specified with a 21-month trend window to capture
+medium-term movement, a seasonal window of 11 to let the month-of-year pattern evolve gradually,
+and the robust option to down-weigh short-lived anomalies such as the March 2020 spike.
+
+```{r}
+#| label: figure-2
+#| layout-ncol: 2
+#| fig-width: 5.4
+#| fig-height: 6
+#| fig-alt:
+#|   - "STL decomposition of raw calls in four stacked panels: observed, trend, seasonal and remainder. The trend rises from early 2021 and the seasonal swings widen as the level rises."
+#|   - "STL decomposition of log calls in four stacked panels. The seasonal component keeps a more constant range than on the raw scale."
+components_levels <- c("Observed", "Trend", "Seasonal", "Remainder")
+stl_plot <- function(components, observed, title) {
+  long <- components |>
+    as_tibble() |>
+    transmute(date = as.Date(time), Observed = {{ observed }}, Trend = trend,
+              Seasonal = season_year, Remainder = remainder) |>
+    pivot_longer(-date, names_to = "component") |>
+    mutate(component = factor(component, levels = components_levels))
+  zero <- tibble(component = factor(c("Seasonal", "Remainder"), levels = components_levels))
+
+  ggplot(long, aes(date, value)) +
+    geom_hline(data = zero, aes(yintercept = 0), colour = rule, linewidth = 0.4) +
+    geom_line(colour = blue, linewidth = 0.55) +
+    facet_wrap(~component, ncol = 1, scales = "free_y") +
+    scale_y_continuous(labels = scales::label_comma()) +
+    scale_x_date(date_breaks = "5 years", date_labels = "%Y") +
+    labs(title = title, x = NULL, y = NULL)
+}
+
+stl_raw <- calls |>
+  model(STL(Calls ~ trend(window = 21) + season(window = 11), robust = TRUE)) |>
+  components()
+stl_log <- calls |>
+  model(STL(log_Calls ~ trend(window = 21) + season(window = 11), robust = TRUE)) |>
+  components()
+
+stl_plot(stl_raw, Calls, "STL decomposition on raw Calls")
+stl_plot(stl_log, log_Calls, "STL decomposition on log(Calls)")
+```
+
+::: figcap
+**Figure 2:** *STL Decomposition of raw data and STL Decomposition with log transformation*
+:::
+
+The decomposition is first applied to the untransformed series (Figure 2, left panel). The trend
+rises clearly from early 2021 and stabilises at a higher level from 2022 onward, consistent with
+the statistical-scope change discussed in Section 4.1. The remainder concentrates the short-lived
+COVID-19 spike and subsequent drop. The seasonal component, however, is not constant in range: it
+widens visibly with the level of the series, indicating multiplicative seasonality and motivating
+a variance-stabilising transformation before any further modelling.
+
+```{r}
+#| label: boxcox
+box_cox <- function(y, lambda) if (abs(lambda) < 1e-8) log(y) else (y^lambda - 1) / lambda
+
+# Guerrero's method on the full sample and on subsamples
+guerrero_on <- function(df) (df |> features(Calls, guerrero))$lambda_guerrero
+lambda_guerrero <- guerrero_on(calls)
+lambda_sub <- c(
+  "before 2020" = guerrero_on(calls |> filter(time < yearmonth("2020 Jan"))),
+  "before 2022" = guerrero_on(calls |> filter(time < yearmonth("2022 Jan"))),
+  "from 2022"   = guerrero_on(calls |> filter(time >= yearmonth("2022 Jan")))
+)
+
+# Profile log-likelihood for lambda, with a 95% confidence interval
+profile <- tibble(lambda = round(seq(-0.5, 1, by = 0.01), 2)) |>
+  mutate(loglik = sapply(lambda, function(l) {
+    z <- box_cox(calls$Calls, l)
+    -0.5 * length(z) * log(var(z)) + (l - 1) * sum(log(calls$Calls))
+  }))
+lambda_hat <- profile$lambda[which.max(profile$loglik)]
+lambda_ci  <- range(profile$lambda[profile$loglik >= max(profile$loglik) - 1.92])
+
+tibble(
+  Method = c("Guerrero, full sample", paste("Guerrero,", names(lambda_sub)), "Profile log-likelihood"),
+  `λ` = c(num(lambda_guerrero, 2), num(lambda_sub, 2), num(lambda_hat, 2)),
+  `95% confidence interval` = c(rep("", 4), sprintf("[%s, %s]", num(lambda_ci[1], 2), num(lambda_ci[2], 2)))
+) |>
+  kable(align = "lrr")
+```
+
+We used Guerrero's method (Guerrero, 1993) to gauge the optimal lambda. It returned
+λ = `r num(lambda_guerrero, 2)` on the full sample, but was unreliable on this series, with
+subsample estimates ranging from λ = `r num(min(lambda_sub), 2)` to
+λ = `r num(max(lambda_sub), 2)`. We therefore base the choice on a profile log-likelihood, which
+selects λ by maximising the fit of the transformed series to a normal distribution. The estimate
+was λ̂ = `r num(lambda_hat, 2)`, with a 95% confidence interval of [`r num(lambda_ci[1], 2)`,
+`r num(lambda_ci[2], 2)`]. Since this interval comfortably contains λ = 0, the log transformation
+is statistically equivalent to the empirical optimum. We therefore adopt log(Calls) for all
+subsequent modelling: it is supported by the profile likelihood, is more parsimonious than a
+fractional-power transform, and renders first differences interpretable as approximate monthly
+percentage changes (Figure 2, right panel).
+
+```{r}
+#| label: figure-3
+#| fig-height: 3.6
+#| fig-alt: "Two bar charts of the autocorrelation and partial autocorrelation of raw calls up to lag 36. The autocorrelation starts near 0.9 and decays slowly with bumps around lags 12 and 24. The partial autocorrelation has one large spike at lag 1."
+acf_bound <- 1.96 / sqrt(nrow(calls))
+acf_raw <- calls |> ACF(Calls, lag_max = 36) |> as_tibble() |>
+  transmute(lag = as.numeric(lag), value = acf, type = "ACF of raw Calls")
+pacf_raw <- calls |> PACF(Calls, lag_max = 36) |> as_tibble() |>
+  transmute(lag = as.numeric(lag), value = pacf, type = "PACF of raw Calls")
+last_above <- max(acf_raw$lag[cumprod(acf_raw$value > acf_bound) == 1])
+
+ggplot(bind_rows(acf_raw, pacf_raw), aes(lag, value)) +
+  geom_hline(yintercept = c(-acf_bound, acf_bound), colour = ink2, linewidth = 0.5, linetype = "42") +
+  geom_hline(yintercept = 0, colour = rule, linewidth = 0.4) +
+  geom_segment(aes(xend = lag, yend = 0), colour = blue, linewidth = 1.1) +
+  facet_wrap(~type, ncol = 2) +
+  scale_x_continuous(breaks = c(1, 12, 24, 36)) +
+  labs(x = "Lag", y = NULL) +
+  theme(axis.line.x = element_blank(), axis.ticks.x = element_blank())
+```
+
+::: figcap
+**Figure 3:** *ACF & PACF functions of the raw Call counts time series.*
+:::
+
+Correlograms were also included in the analysis (Figure 3). The ACF of the raw series decays
+slowly, with autocorrelations starting around 0.88 at lag 1 and remaining above the significance
+band up to lag `r last_above`. The decay is not strictly monotonic: the autocorrelations rise
+again around lags 11–12 and 23–24, forming clear seasonal bumps that match the annual cycle
+described previously. The PACF is dominated by a single large spike at lag 1, suggesting a
+possible AR(1) component. These two diagnostics confirm the trend and seasonality already visible
+in the raw series and motivate formal stationarity testing and seasonal autoregressive components.
+
+### Stationarity
+
+Stationarity is a prerequisite for ARIMA modelling: a series is stationary when its probabilistic
+properties (mean, variance, autocovariances) do not depend on time (Hyndman & Athanasopoulos,
+2021). We test for stationarity before identifying model orders, using two tests with opposite
+nulls: the augmented Dickey–Fuller (ADF) test (null: unit root) and the KPSS test (null:
+stationarity). The ADF lag length is set by a data-dependent downtesting rule (Ng & Perron, 1995).
+
+```{r}
+#| label: unit-roots
+log_ts  <- ts(calls$log_Calls, start = c(2011, 3), frequency = 12)
+dlog_ts <- diff(log_ts)
+
+# Lag length: start at Schwert's upper bound and drop lags until the last one is significant
+k_max <- ceiling(12 * (length(log_ts) / 100)^0.25)
+lag_search <- tibble(lags = k_max:(k_max - 3)) |>
+  mutate(t_last_lag = sapply(lags, function(k) {
+    reg <- coef(summary(ur.df(log_ts, type = "trend", lags = k))@testreg)
+    reg[nrow(reg), "t value"]
+  }))
+k_adf <- lag_search$lags[which(abs(lag_search$t_last_lag) > 1.645)[1]]
+
+adf_level  <- ur.df(log_ts, type = "trend", lags = k_adf)
+kpss_level <- ur.kpss(log_ts, type = "tau")
+za_level   <- ur.za(log_ts, model = "both", lag = k_adf)
+adf_diff_drift <- ur.df(dlog_ts, type = "drift", lags = k_adf)
+adf_diff_none  <- ur.df(dlog_ts, type = "none", lags = k_adf)
+kpss_diff  <- ur.kpss(dlog_ts, type = "mu")
+n_diffs <- calls |> features(log_Calls, list(unitroot_ndiffs, unitroot_nsdiffs))
+
+tibble(
+  Series = c(rep("log(Calls)", 3), rep("First difference", 3)),
+  Test = c("ADF with trend", "KPSS with trend", "Zivot–Andrews, one break",
+           "ADF with drift", "ADF without drift", "KPSS"),
+  `Null hypothesis` = c("unit root", "trend-stationarity", "unit root",
+                        "unit root", "unit root", "stationarity"),
+  Statistic = c(adf_level@teststat[1, "tau3"], kpss_level@teststat, za_level@teststat,
+                adf_diff_drift@teststat[1, "tau2"], adf_diff_none@teststat[1, "tau1"], kpss_diff@teststat),
+  `5% critical value` = c(adf_level@cval["tau3", "5pct"], kpss_level@cval[1, "5pct"], za_level@cval[2],
+                          adf_diff_drift@cval["tau2", "5pct"], adf_diff_none@cval["tau1", "5pct"],
+                          kpss_diff@cval[1, "5pct"])
+) |>
+  mutate(`At 5%` = case_when(
+    grepl("KPSS", Test) & Statistic > `5% critical value` ~ "rejected",
+    !grepl("KPSS", Test) & Statistic < `5% critical value` ~ "rejected",
+    TRUE ~ "not rejected"
+  )) |>
+  kable(digits = 3)
+```
+
+The downtesting rule retains k = `r k_adf`, consistent with annual dependence in monthly data. On
+the log-transformed series, the ADF test with a trend term does not reject the unit-root null at
+any conventional significance level. The complementary KPSS test rejects trend-stationarity at the
+5% level. The two tests therefore agree that log(Calls) is not stationary in levels.
+
+The Zivot–Andrews test, which allows one endogenously selected break, also fails to reject the
+unit-root null, and the automatic procedures `unitroot_ndiffs` and `unitroot_nsdiffs` recommend
+`r n_diffs$ndiffs` non-seasonal and `r n_diffs$nsdiffs` seasonal differences.
+
+After first-differencing the picture reverses: the ADF rejects the unit root at the 1% level both
+with and without a drift term (t = `r num(adf_diff_drift@teststat[1, "tau2"], 2)` and
+`r num(adf_diff_none@teststat[1, "tau1"], 2)`), and the KPSS statistic of
+`r num(kpss_diff@teststat, 3)` sits far below its 10% critical value of
+`r num(kpss_diff@cval[1, "10pct"], 3)`, so it does not reject stationarity. We therefore conclude
+log(Calls) is I(1) and set d = 1, D = 0.
+
+One caveat applies: unit-root tests cannot distinguish genuine non-stationarity from stationarity
+around a break-induced level shift (Perron, 1989), which our series plausibly has. We therefore
+carry both views forward, employing SARIMA and differenced intervention models on one hand, and on
+the other modelling the shift with a step dummy in the level-intervention model of Section 4.5.
+
+### Structural breaks
+
+Identifying and accommodating structural breaks is critical for credible forecasting, since
+unmodelled changes in level or slope can bias parameter estimates and distort prediction
+intervals. We therefore tested for breaks rather than relying only on visuals. Our strategy
+combines three complementary approaches for interrupted time series: an unknown-date sup-F (QLR)
+test for breaks in the AR(1) representation, a General-to-Specific (GETS) selection over a
+candidate set of pre-specified interventions, and Step Indicator Saturation (SIS), an automatic
+detection device that searches over all possible step shifts in the sample.
+
+```{r}
+#| label: supf
+# Current and lagged values of log(Calls)
+calls_lag <- calls |>
+  select(log_Calls) |>
+  mutate(Lag0 = log_Calls, Lag1 = lag(log_Calls))
+
+# F statistics across all eligible break points (15% trimming) in the AR(1) relationship
+qlr <- Fstats(Lag0 ~ Lag1, data = as.ts(calls_lag |> select(Lag0, Lag1)), from = 0.15)
+qlr_test <- sctest(qlr, type = "supF")
+
+# Location of the break
+bp_pos <- breakpoints(qlr, alpha = 0.05)$breakpoints
+break_row <- calls |>
+  mutate(position = row_number()) |>
+  filter(position %in% bp_pos)
+
+# The same test on the differenced series
+qlr_diff <- sctest(Fstats(dlog_ts ~ 1, from = 0.15), type = "supF")
+
+tibble(
+  Series = c("log(Calls), AR(1)", "First difference"),
+  `sup-F` = num(c(qlr_test$statistic, qlr_diff$statistic), 2),
+  `p-value` = c(sci(qlr_test$p.value), num(qlr_diff$p.value, 2)),
+  `Breakpoint (observation)` = c(as.character(bp_pos), ""),
+  Date = c(format(break_row$time, "%B %Y"), "")
+) |>
+  kable(align = "lrrrl")
+```
+
+The sup-F test decisively rejects parameter constancy (sup-F = `r num(qlr_test$statistic, 2)`,
+p = `r sci(qlr_test$p.value)`) and dates the dominant break to early 2021,
+`r format(break_row$time, "%B %Y")` at the peak, not January 2022 as first hypothesised. This
+timing is important: the operational expansion of the 016 service in March 2021 preceded the
+formal statistical-population change of January 2022 by roughly nine months. Because the
+expanded-scope calls do not enter the counted series until January 2022 (Section 4.1), this
+early-2021 shift cannot be the accounting change appearing early; it is a genuine rise in recorded
+call volume whose precise driver we do not claim to identify. Re-run on the differenced series,
+sup-F no longer rejects, indicating a one-off level shift rather than a change in the growth rate.
+
+```{r}
+#| label: gets
+y <- calls$log_Calls
+dummies <- calls |>
+  as_tibble() |>
+  select(step_2022, peak_aug2016, covid_mar20, covid_apr20, covid_may20) |>
+  as.matrix()
+
+# General unrestricted model, then general-to-specific selection at 5%
+gum <- arx(y, mc = TRUE, ar = 1, mxreg = dummies)
+kept <- getsm(gum, t.pval = 0.05, info.method = "sc", print.searchinfo = FALSE)
+arch_p <- gum$diagnostics["Ljung-Box ARCH(1)", "p-value"]
+```
+
+GETS, starting from a model with an AR(1) term, a January 2022 step, an August 2016 pulse and
+March–May 2020 pulses, retained `r paste0("<code>", names(coef(kept)), "</code>", collapse = ", ")`:
+the AR(1), the 2022 step, the August 2016 pulse and the April 2020 pulse. The March and May 2020
+pulses were dropped as individually non-significant (see [Appendix B](#appendix-b)).
+
+```{r}
+#| label: sis
+# Step indicator saturation at a 1% threshold
+sis_model <- isat(y, mc = TRUE, ar = 1, sis = TRUE, iis = FALSE, t.pval = 0.01,
+                  print.searchinfo = FALSE)
+
+# Map the retained step indicators to dates
+sis_vars <- grep("^sis", names(coef(sis_model)), value = TRUE)
+sis_dates <- tibble(variable = sis_vars,
+                    position = as.integer(sub("sis", "", sis_vars)),
+                    coefficient = unname(coef(sis_model)[sis_vars])) |>
+  mutate(time = calls$time[position]) |>
+  arrange(position)
+
+sis_dates |>
+  transmute(Indicator = variable, Date = format(time, "%b %Y"), Coefficient = coefficient,
+            `Approx. effect, %` = 100 * (exp(coefficient) - 1)) |>
+  kable(digits = c(0, 0, 3, 1), align = "llrr")
+```
+
+SIS, at a stringent 1% significance threshold to avoid over-fitting, independently flagged the
+August 2016 spike, the COVID period and a significant early-2021 transition; this last finding
+confirms the previous sup-F results. Adjacent steps of opposite sign indicate a temporary shock
+rather than a permanent break, as in the short-lived cluster at the turn of 2014–2015.
+
+Residuals on these models show no autocorrelation but mild volatility clustering (ARCH test,
+p = `r num(arch_p, 3)`), which we revisit as a limitation.
+
+We therefore carry three interventions into the forecasting models: a step at January 2022 (the
+statistical-population definition change), a pulse at August 2016 (the unexplained but
+data-validated spike), and pulses at March, April and May 2020 (the COVID-19 lockdown shock). We
+keep all three COVID months as one lockdown intervention on external grounds even though GETS
+dropped two of them individually, as the state of emergency is unambiguous. The early-2021
+evidence is retained as a robustness check rather than a separate regressor: the January 2022 date
+is externally documented, whereas the early-2021 dates have no institutional event to anchor them.
+
+### Model specification
+
+We estimate four competing specifications on log(Calls). All are univariate or use only the
+deterministic intervention regressors identified above; no exogenous variables are introduced.
+
+```{r}
+#| label: models
+# Training and test samples (Section 4.6)
+train <- calls |> filter(time < yearmonth("2025 Jan"))
+test  <- calls |> filter(time >= yearmonth("2025 Jan"))
+
+fit <- train |>
+  model(
+    ets = ETS(log_Calls),
+    sarima = ARIMA(log_Calls ~ pdq(0:2, 1, 0:2) + PDQ(0:2, 0, 0:2),
+                   stepwise = FALSE, approximation = FALSE),
+    arimax_level = ARIMA(log_Calls ~ 1 + step_2022 + peak_aug2016 + covid_mar20 + covid_apr20 + covid_may20 +
+                           pdq(1, 0, 0) + PDQ(2, 0, 0)),
+    arimax_d1 = ARIMA(log_Calls ~ step_2022 + peak_aug2016 + covid_mar20 + covid_apr20 + covid_may20 +
+                        pdq(0:2, 1, 0:2) + PDQ(0:2, 0, 0:2),
+                      stepwise = FALSE, approximation = FALSE)
+  )
+
+spec <- sapply(names(fit), function(m) gsub("[<>]", "", format(fit[[m]])))
+coefs <- tidy(fit)
+coef_of <- function(model, term) coefs$estimate[coefs$.model == model & coefs$term == term]
+
+tibble(model = names(spec), specification = unname(spec)) |> kable()
+```
+
+The first benchmark is an Exponential Smoothing State Space (ETS) model with automatic parameter
+selection. ETS is the canonical adaptive baseline in the Hyndman & Rostami-Tabar (2024) framework
+and a useful comparator because its smoothing parameters absorb structural change implicitly
+through state updating, without explicit intervention modelling. The automatic procedure selected
+an `r spec[["ets"]]` specification with high level-smoothing (α ≈ `r num(coef_of("ets", "alpha"), 2)`)
+and very low seasonal-smoothing (γ ≈ `r sci(coef_of("ets", "gamma"))`), indicating that the model
+retains a fixed annual pattern while remaining highly adaptive in level.
+
+The second is a baseline SARIMA on log(Calls). We allowed the orders to be selected over
+(p, d, q) ∈ {0,1,2} × {1} × {0,1,2} and (P, D, Q) ∈ {0,1,2} × {0} × {0,1,2} with exhaustive search
+rather than stepwise approximation, using AICc for selection. The chosen specification was
+S`r spec[["sarima"]]`, consistent with the ACF and PACF heuristics on the first-differenced log
+series: weak non-seasonal dependence, but pronounced seasonal autocorrelation at lags 12 and 24
+that is naturally captured by two seasonal AR terms.
+
+The third and fourth specifications are intervention models that use the same break-derived
+dummies but differ in whether they difference the series. The level-intervention ARIMAX
+(`arimax_level`) takes the Perron view that the I(1) finding is induced by the January 2022 break:
+it models log(Calls) directly in levels as a stationary AR(1)-SAR(2) process around the
+intervention dummies, on the premise that once the permanent step is included the series is
+stationary and needs no differencing. The differenced ARIMAX (`arimax_d1`) takes the opposite
+view, embedding the same intervention regressors inside the differenced SARIMA(1,1,1)(2,0,0)[12]
+structure, so the step dummy contributes only at January 2022 itself and zero thereafter.
+
+### Evaluation framework
+
+We adopt a two-stage evaluation strategy. First, all models are estimated on a training sample
+running from `r format(min(train$time), "%B %Y")` to `r format(max(train$time), "%B %Y")`
+(`r nrow(train)` monthly observations) and evaluated on a test sample from
+`r format(min(test$time), "%B %Y")` to `r format(max(test$time), "%B %Y")` (`r nrow(test)`
+observations). The holdout period lies entirely within the stabilised post-2022 regime and
+therefore measures forecasting performance after the shift.
+
+Second, to assess generalisation across forecast origins that span the structural break, we apply
+rolling-origin cross-validation (Hyndman & Athanasopoulos, 2021). Forecast origins begin in
+February 2022, immediately after the candidate statistical break, and roll forward at three-month
+increments through February 2025, yielding 13 forecast origins. At each origin, all four models
+are re-estimated on the data available up to that point and produce 12-step-ahead forecasts. By
+varying the origin, we observe how each model behaves when the training window straddles the
+break ("near-break" origins), when it ends shortly after ("early-stable" origins), and when the
+break is well in the past ("stable" origins). We summarise performance using RMSE, MAE and MAPE
+on the log scale and complement these with paired t-tests across origins, noting that overlapping
+rolling forecast errors are not independent and the resulting p-values are supportive rather than
+conclusive evidence (Hyndman & Rostami-Tabar, 2024).
+
+```{r}
+#| label: windows
+mask <- function(df, from, to) {
+  df |> mutate(log_Calls = if_else(time >= yearmonth(from) & time <= yearmonth(to), NA_real_, log_Calls))
+}
+windows <- list(
+  "Full sample" = train,
+  "Post-2022 (January 2022 onwards)" = train |> filter(time >= yearmonth("2022 Jan")),
+  "Post-2021 (March 2021 onwards)" = train |> filter(time >= yearmonth("2021 Mar")),
+  "Post-COVID (June 2020 onwards)" = train |> filter(time >= yearmonth("2020 Jun")),
+  "Full sample, March–May 2020 set to missing" = mask(train, "2020 Mar", "2020 May"),
+  "Full sample, 2020 set to missing" = mask(train, "2020 Jan", "2020 Dec")
+)
+
+window_tbl <- bind_rows(lapply(names(windows), function(name) {
+  m <- windows[[name]] |> model(auto = ARIMA(log_Calls, stepwise = FALSE, approximation = FALSE))
+  a <- accuracy(forecast(m, new_data = test), test)
+  tibble(`Training window` = name, Observations = nrow(windows[[name]]), `Holdout RMSE (log scale)` = a$RMSE)
+}))
+window_rmse <- setNames(window_tbl[[3]], window_tbl[[1]])
+
+kable(window_tbl, digits = 3)
+```
+
+Before main estimation, two preliminary checks on training-sample selection were conducted,
+drawing on the strategies catalogued in Hyndman & Rostami-Tabar (2024). Comparing an automatic
+SARIMA estimated on four candidate windows, the full pre-2025 sample achieved the lowest holdout
+RMSE (`r num(window_rmse[[1]], 3)` on the log scale), with post-2022 a close second
+(`r num(window_rmse[[2]], 3)`). Restricting estimation to post-COVID
+(RMSE `r num(window_rmse[[4]], 3)`) or post-2021 (`r num(window_rmse[[3]], 3)`) data worsened
+performance. A targeted set-to-missing strategy that retained the full sample but masked
+March–May 2020 produced a slightly worse holdout RMSE (`r num(window_rmse[[5]], 3)`) than the
+full sample, and masking the entire 2020 calendar year was worse still
+(RMSE `r num(window_rmse[[6]], 3)`). We therefore retained the full training sample for all main
+models, on the grounds that older observations contribute useful seasonal information that more
+than offsets the bias from including the pre-break regime.
+
+## Results
+
+### In-sample fit
+
+In-sample fit statistics are reported in [Appendix C](#appendix-c), Table 1. AICc is not
+comparable across different orders of differencing (Hyndman & Athanasopoulos, 2021), so the level
+specification (`arimax_level`, d = 0) and the differenced specifications (SARIMA and `arimax_d1`,
+d = 1) cannot be placed on a single scale, and the ETS likelihood is not comparable to the
+ARIMA-class models. Since all four are residually adequate (Section 5.2), model selection rests on
+out-of-sample forecast accuracy rather than in-sample criteria.
+
+### Residual diagnostics
+
+```{r}
+#| label: ljung-box
+ljung <- function(model, dof) {
+  res <- augment(fit |> select(all_of(model)))
+  bind_rows(lapply(c(12, 24), function(lag) {
+    res |> features(.innov, ljung_box, lag = lag, dof = dof) |> mutate(lag = lag)
+  }))
+}
+lb_tbl <- bind_rows(ljung("ets", 0), ljung("sarima", 4), ljung("arimax_d1", 4), ljung("arimax_level", 3))
+
+lb_tbl |>
+  mutate(lag = paste("p-value, lag", lag)) |>
+  select(model = .model, lag, lb_pvalue) |>
+  pivot_wider(names_from = lag, values_from = lb_pvalue) |>
+  kable(digits = 2)
+```
+
+Ljung–Box tests with degrees-of-freedom adjustments for the ARMA orders return p-values above 0.05
+for all four models at both lag 12 and lag 24, indicating no remaining residual autocorrelation in
+any specification. The lowest p-value overall is for ETS at lag 12
+(p = `r num(min(lb_tbl$lb_pvalue), 2)`), which still does not reject white noise at conventional
+levels.
+
+Innovation-residual plots (see [Appendix A](#appendix-a)) for SARIMA, `arimax_d1` and ETS show
+residuals centred around zero with no obvious structure beyond mildly elevated volatility around
+the COVID and early-2021 periods, mirroring the finding from the ARCH test in Section 4.4. The
+residuals are slightly right-skewed but not extremely so, with the largest positive deviations
+concentrated at the August 2016 and April 2020 observations. We conclude that all four models are
+statistically adequate from a residual-diagnostic standpoint, so the choice between them must rest
+on forecast performance.
+
+### Hold-out forecast accuracy
+
+```{r}
+#| label: table-2
+fc <- fit |> forecast(new_data = test)
+table2 <- accuracy(fc, test) |>
+  select(model = .model, RMSE, MAE, MAPE) |>
+  arrange(RMSE)
+acc <- function(model, metric) table2[[metric]][table2$model == model]
+
+table2 |> mutate(across(-model, sig3)) |> kable(align = "lrrr")
+```
+
+::: figcap
+**Table 2.** *Evaluation table for fitted models on test period.*
+:::
+
+On the 2025–2026 holdout, SARIMA achieves the lowest log-scale RMSE
+(`r num(acc("sarima", "RMSE"), 3)`), with `arimax_d1` indistinguishable for practical purposes
+(RMSE `r num(acc("arimax_d1", "RMSE"), 3)`, MAPE `r num(acc("arimax_d1", "MAPE"), 2)`% versus
+`r num(acc("sarima", "MAPE"), 2)`%). ETS is meaningfully worse
+(RMSE `r num(acc("ets", "RMSE"), 3)`, MAPE `r num(acc("ets", "MAPE"), 2)`%), and the
+level-intervention model, despite the stronger in-sample fit, is markedly worse out of sample,
+with `arimax_level` at RMSE ≈ `r num(acc("arimax_level", "RMSE"), 2)` and
+MAPE ≈ `r num(acc("arimax_level", "MAPE"), 2)`%.
+
+```{r}
+#| label: plot-holdout
+#| fig-height: 5.6
+#| fig-alt: "Four panels, one for each model, showing actual calls from 2023 to March 2026 and each model's forecast for the last 15 months with prediction intervals. SARIMA and arimax_d1 stay closest to the actual line. The arimax_level forecast falls away from the actual calls."
+# Forecasts and prediction intervals, back-transformed from the log scale
+intervals <- function(fc) {
+  fc |>
+    hilo(level = c(80, 95)) |>
+    as_tibble() |>
+    unpack_hilo(c(`80%`, `95%`)) |>
+    transmute(.model, time, date = as.Date(time), point = exp(.mean),
+              lower_80 = exp(`80%_lower`), upper_80 = exp(`80%_upper`),
+              lower_95 = exp(`95%_lower`), upper_95 = exp(`95%_upper`))
+}
+
+panel_names <- table2 |>
+  transmute(.model = model, panel = sprintf("%s: RMSE %s", model, sig3(RMSE))) |>
+  mutate(panel = factor(panel, levels = panel))
+recent <- calls |> filter(time >= yearmonth("2023 Jan")) |> as_tibble()
+fc_plot <- intervals(fc) |> left_join(panel_names, by = ".model")
+
+p_holdout <- ggplot() +
+  geom_ribbon(data = fc_plot, aes(date, ymin = lower_95, ymax = upper_95), fill = blue, alpha = 0.10) +
+  geom_ribbon(data = fc_plot, aes(date, ymin = lower_80, ymax = upper_80), fill = blue, alpha = 0.16) +
+  geom_line(data = tidyr::crossing(recent, panel = panel_names$panel),
+            aes(date, Calls, colour = "Actual"), linewidth = 0.6) +
+  geom_line(data = fc_plot, aes(date, point, colour = "Forecast"), linewidth = 0.8) +
+  facet_wrap(~panel, ncol = 2) +
+  scale_colour_manual(values = c(Actual = ink, Forecast = blue), name = NULL) +
+  scale_y_log10(labels = scales::label_comma(), breaks = c(6000, 8000, 10000, 13000)) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(title = "Hold-out forecasts vs actuals",
+       subtitle = "Models estimated on pre-2025 data. Shaded: 80% and 95% prediction intervals",
+       x = NULL, y = "Calls (log scale)")
+
+save_figure(p_holdout, "holdout-forecasts.png", height = 5.6)
+p_holdout
+```
+
+This holdout result reveals an important divergence between in-sample and out-of-sample
+performance: the level ARIMAX specification fits the past well but extrapolates poorly. The
+mechanism is that the post-2022 step coefficient encodes a level shift that the AR(1) error
+process re-introduces at every forecast horizon, leading to systematically biased extrapolation in
+2025–2026. The differenced ARIMAX avoids this problem: the regressor effectively contributes a
+single one-off pulse in the training period and nothing in the forecast horizon, leaving the
+seasonal-ARIMA structure to do the forecasting work.
+
+### Rolling-origin cross-validation
+
+```{r}
+#| label: cv
+h <- 12
+cv <- calls |>
+  stretch_tsibble(.init = 132, .step = 3) |>
+  group_by(.id) |>
+  filter(max(time) <= max(calls$time) - h) |>
+  ungroup()
+
+fit_cv <- cv |>
+  model(
+    ets = ETS(log_Calls),
+    sarima = ARIMA(log_Calls ~ 0 + pdq(1, 1, 1) + PDQ(2, 0, 0)),
+    arimax_level = ARIMA(log_Calls ~ 1 + step_2022 + peak_aug2016 + covid_mar20 + covid_apr20 + covid_may20 +
+                           pdq(1, 0, 0) + PDQ(2, 0, 0)),
+    arimax_d1 = ARIMA(log_Calls ~ step_2022 + peak_aug2016 + covid_mar20 + covid_apr20 + covid_may20 +
+                        pdq(1, 1, 1) + PDQ(2, 0, 0))
+  )
+fc_cv <- fit_cv |> forecast(new_data = new_data(cv, n = h) |> add_interventions())
+
+# Accuracy at each origin, then averaged across origins
+cv_accuracy_by_origin <- fc_cv |>
+  accuracy(calls, by = c(".model", ".id")) |>
+  select(.model, .id, RMSE, MAE, MAPE)
+
+cv_accuracy <- cv_accuracy_by_origin |>
+  group_by(model = .model) |>
+  summarise(RMSE = mean(RMSE), MAE = mean(MAE), MAPE = mean(MAPE)) |>
+  arrange(RMSE)
+cv_of <- function(model, metric) cv_accuracy[[metric]][cv_accuracy$model == model]
+
+cv_accuracy |> mutate(across(-model, sig3)) |> kable(align = "lrrr")
+```
+
+```{r}
+#| label: cv-tests
+errors_by_model <- cv_accuracy_by_origin |>
+  select(.model, .id, RMSE) |>
+  pivot_wider(names_from = .model, values_from = RMSE)
+
+paired <- function(a, b) {
+  t <- t.test(errors_by_model[[a]], errors_by_model[[b]], paired = TRUE)
+  tibble(comparison = paste(a, "vs", b), mean_difference = unname(t$estimate), p_value = t$p.value)
+}
+tests <- bind_rows(paired("arimax_d1", "sarima"), paired("arimax_d1", "ets"),
+                   paired("arimax_level", "sarima"))
+
+tests |>
+  transmute(Comparison = comparison, `Mean difference in RMSE` = mean_difference,
+            `p-value` = pval(p_value)) |>
+  kable(digits = 3, align = "lrr")
+```
+
+Across the `r n_distinct(cv$.id)` rolling forecast origins from February 2022 to February 2025,
+the ranking shifts. ETS has the lowest mean log-scale RMSE (`r num(cv_of("ets", "RMSE"), 3)`) and
+MAPE (`r num(cv_of("ets", "MAPE"), 2)`%), narrowly ahead of `arimax_d1`
+(RMSE `r num(cv_of("arimax_d1", "RMSE"), 3)`, MAPE `r num(cv_of("arimax_d1", "MAPE"), 2)`%) and
+SARIMA (RMSE `r num(cv_of("sarima", "RMSE"), 3)`, MAPE `r num(cv_of("sarima", "MAPE"), 2)`%), with
+the level-intervention model well behind (RMSE ≈ `r num(cv_of("arimax_level", "RMSE"), 3)`).
+Paired t-tests across origins confirm that ETS is numerically best but not statistically
+distinguishable from `arimax_d1` (mean difference `r num(tests$mean_difference[2], 3)`,
+p = `r num(tests$p_value[2], 2)`), and that `arimax_d1` and SARIMA are essentially tied (mean
+difference `r num(tests$mean_difference[1], 3)`, p = `r num(tests$p_value[1], 2)`). The level
+ARIMAX specification is significantly worse than SARIMA in paired comparisons
+(p `r pval(tests$p_value[3])`), though we treat these p-values as supportive rather than
+conclusive given the dependence between overlapping rolling forecast errors.
+
+Disaggregating the rolling-origin RMSE by sub-period clarifies the divergence between holdout and
+CV rankings. We define three periods according to the last training observation: near-break
+origins ending on or before December 2022, early-stable origins ending in 2023, and stable origins
+ending between February 2024 and February 2025.
+
+```{r}
+#| label: table-3
+origin_periods <- cv |>
+  as_tibble() |>
+  group_by(.id) |>
+  summarise(last_train = max(time)) |>
+  mutate(period = case_when(last_train <= yearmonth("2022 Dec") ~ "near_break",
+                            last_train <= yearmonth("2023 Dec") ~ "early_stable",
+                            TRUE ~ "stable"))
+
+cv_accuracy_by_period <- cv_accuracy_by_origin |>
+  left_join(origin_periods, by = ".id") |>
+  group_by(model = .model, period) |>
+  summarise(RMSE = mean(RMSE), origins = n(), .groups = "drop")
+rmse_in <- function(model, period) {
+  cv_accuracy_by_period$RMSE[cv_accuracy_by_period$model == model & cv_accuracy_by_period$period == period]
+}
+n_origins <- function(p) sum(origin_periods$period == p)
+
+table3 <- cv_accuracy_by_period |>
+  select(model, period, RMSE) |>
+  pivot_wider(names_from = period, values_from = RMSE)
+
+table3 |> mutate(across(-model, sig3)) |> kable(align = "lrrr")
+```
+
+::: figcap
+**Table 3:** *Rolling-origin RMSE by forecast-origin sub-period (log scale)*
+:::
+
+```{r}
+#| label: plot-cv-period
+#| fig-height: 3.4
+#| fig-alt: "Three panels of horizontal bars showing mean forecast error for four models, for near-break, early-stable and stable origins. Near the break ETS is lowest at 0.096 and SARIMA is 0.156. In the early-stable period SARIMA is lowest at 0.073. In the stable period ETS, SARIMA and arimax_d1 are within 0.005 of each other."
+period_levels <- c("near_break", "early_stable", "stable")
+cv_period_plot <- cv_accuracy_by_period |>
+  group_by(period) |>
+  mutate(best = RMSE == min(RMSE)) |>
+  ungroup() |>
+  mutate(period = factor(period, levels = period_levels)) |>
+  arrange(period) |>
+  mutate(model = factor(model, levels = rev(c("ets", "sarima", "arimax_d1", "arimax_level"))),
+         panel = sprintf("%s (%d origins)", period, origins),
+         panel = factor(panel, levels = unique(panel)))
+
+p_cv_period <- ggplot(cv_period_plot, aes(RMSE, model, fill = model)) +
+  geom_col(width = 0.4) +
+  geom_vline(xintercept = 0, colour = rule, linewidth = 0.4) +
+  geom_text(aes(label = sig3(RMSE), fontface = if_else(best, "bold", "plain")),
+            hjust = -0.18, size = 3.5, colour = ink) +
+  facet_wrap(~panel, ncol = 3) +
+  scale_fill_manual(values = model_cols, guide = "none") +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.3))) +
+  labs(title = "Rolling-origin RMSE by forecast-origin sub-period",
+       subtitle = "Mean RMSE of 12-step-ahead forecasts on the log scale. Best model in each period in bold",
+       x = NULL, y = NULL) +
+  theme(panel.grid.major = element_blank(), axis.text.x = element_blank(),
+        axis.line.x = element_blank(), axis.ticks.x = element_blank(),
+        axis.text.y = element_text(colour = ink))
+
+save_figure(p_cv_period, "cv-by-period.png", height = 3.4)
+p_cv_period
+```
+
+ETS dominates the near-break period (`r n_origins("near_break")` origins;
+RMSE `r num(rmse_in("ets", "near_break"), 3)` versus `r num(rmse_in("sarima", "near_break"), 3)`
+for SARIMA), reflecting its high level-smoothing parameter and ability to absorb the post-2021
+transition quickly. SARIMA in turn dominates the early-stable period
+(`r n_origins("early_stable")` origins; `r num(rmse_in("sarima", "early_stable"), 3)` versus
+`r num(rmse_in("ets", "early_stable"), 3)` for ETS), once the underlying process has stabilised.
+In the stable period (`r n_origins("stable")` origins) the three top models converge
+(ETS `r num(rmse_in("ets", "stable"), 3)`, SARIMA `r num(rmse_in("sarima", "stable"), 3)`,
+`arimax_d1` `r num(rmse_in("arimax_d1", "stable"), 3)`). The level-intervention model lags in all
+three periods.
+
+Models that fit a permanent step dummy are vulnerable to misspecification when the post-shift
+dynamics are themselves still evolving, while purely differenced or highly adaptive models absorb
+the transition more gracefully. ETS wins where adaptation matters, SARIMA wins where seasonal
+precision matters, and `arimax_d1` tracks SARIMA closely because the first difference of the step
+dummy degrades to a one-off pulse outside the training period.
+
+### Final 12-month forecasts
+
+For the final 12-month forecast we retain SARIMA as the primary model, ETS as the adaptive
+benchmark, and `arimax_d1` as the intervention-robustness model. Each retained model is
+re-estimated on the full sample through March 2026 and used to produce monthly forecasts through
+March 2027.
+
+```{r}
+#| label: figure-4
+#| fig-height: 5.8
+#| fig-alt: "Three stacked panels, one each for arimax_d1, ets and sarima, showing calls from 2022 to March 2026 followed by 12-month forecasts with 80% and 95% prediction intervals. The arimax_d1 and sarima forecasts are almost the same. The ets forecast is higher."
+final_fit <- calls |>
+  model(
+    ets = ETS(log_Calls),
+    sarima = ARIMA(log_Calls ~ 0 + pdq(1, 1, 1) + PDQ(2, 0, 0)),
+    arimax_d1 = ARIMA(log_Calls ~ step_2022 + peak_aug2016 + covid_mar20 + covid_apr20 + covid_may20 +
+                        pdq(1, 1, 1) + PDQ(2, 0, 0))
+  )
+# Future months are after 2022, so the step is 1 and the historical pulses are 0
+future <- new_data(calls, n = 12) |> add_interventions()
+final_fc <- final_fit |> forecast(new_data = future)
+final_calls <- intervals(final_fc)
+
+history <- calls |> filter(time >= yearmonth("2022 Jan")) |> as_tibble()
+p_final <- ggplot(final_calls) +
+  geom_ribbon(aes(date, ymin = lower_95, ymax = upper_95, fill = .model), alpha = 0.16) +
+  geom_ribbon(aes(date, ymin = lower_80, ymax = upper_80, fill = .model), alpha = 0.28) +
+  geom_line(data = tidyr::crossing(history, .model = unique(final_calls$.model)),
+            aes(date, Calls), colour = ink, linewidth = 0.6) +
+  geom_line(aes(date, point, colour = .model), linewidth = 0.8) +
+  facet_wrap(~.model, ncol = 1) +
+  scale_colour_manual(values = model_cols, aesthetics = c("colour", "fill"), guide = "none") +
+  scale_y_log10(labels = scales::label_comma(), breaks = c(8000, 10000, 13000)) +
+  scale_x_date(date_breaks = "1 year", date_labels = "%Y") +
+  labs(title = "Final 12-month forecasts",
+       subtitle = "SARIMA primary model, ETS benchmark, ARIMAX_d1 intervention robustness. Shaded: 80% and 95% intervals",
+       x = NULL, y = "Calls (log scale)")
+
+save_figure(p_final, "final-forecast.png", height = 5.8)
+p_final
+```
+
+::: figcap
+**Figure 4:** *Final forecast of 12 months*
+:::
+
+```{r}
+#| label: final-table
+totals <- final_calls |> group_by(.model) |> summarise(total = sum(point))
+total_of <- function(m) totals$total[totals$.model == m]
+sarima_fc <- final_calls |> filter(.model == "sarima")
+point_range <- range(final_calls$point[final_calls$.model %in% c("sarima", "arimax_d1")])
+
+final_tbl <- final_calls |>
+  select(.model, time, point) |>
+  pivot_wider(names_from = .model, values_from = point) |>
+  left_join(sarima_fc |> select(time, lower_80, upper_80, lower_95, upper_95), by = "time") |>
+  transmute(Month = format(time, "%b %Y"), sarima, lower_80, upper_80, lower_95, upper_95, ets, arimax_d1)
+
+bind_rows(
+  final_tbl |> mutate(across(-Month, ~ num(.x))),
+  tibble(Month = "12 months", sarima = num(total_of("sarima")), lower_80 = "", upper_80 = "",
+         lower_95 = "", upper_95 = "", ets = num(total_of("ets")), arimax_d1 = num(total_of("arimax_d1")))
+) |>
+  kable(align = "lrrrrrrr",
+        caption = "Point forecasts in calls. The interval columns are the SARIMA prediction intervals.")
+```
+
+SARIMA and `arimax_d1` produce nearly identical paths, with monthly point forecasts ranging from
+approximately `r num(point_range[1], -2)` to `r num(point_range[2], -2)` calls and an annual
+total of roughly 121,000 calls over the 12-month horizon. In the first months of the horizon the
+80% prediction intervals span roughly ±13% around the point forecasts and the 95% intervals
+approximately ±25%, reflecting both the asymmetry introduced by the log back-transformation and
+the residual heteroskedasticity documented across the regime change. ETS produces systematically
+higher point forecasts, with an annual total of approximately `r num(total_of("ets"), -3)` calls,
+driven by its rapid adaptation to the upward drift observed in the most recent months. The
+divergence between ETS and SARIMA averages 7–9% over the horizon and widens during the summer peak
+months. We interpret this as a genuine difference in extrapolation strategy rather than a
+tie-break: SARIMA assumes the post-2022 regime is approximately mean-reverting around the recently
+estimated level, while ETS assumes the recent upward drift will continue.
+
+## Conclusion
+
+For service planning the models point to the same broad picture. Monthly call volume has settled
+into a higher, more variable regime since 2022, regularly above 9,000 calls, and demand peaks
+every August, the month to staff most heavily. Over the coming year the models project between
+roughly 121,000 calls (the SARIMA view, assuming demand holds near its recent level) and 130,000
+(the ETS view, extrapolating the recent upward drift), a spread of about 7–9%. Because
+under-staffing a violence helpline carries a high human cost, the prudent planning figure is the
+upper end of this range, with reserve capacity for the August peak; and because volatility has
+risen since the regime change, capacity should be anchored to the interval ranges rather than to a
+single point forecast.
+
+These projections come from comparing ETS and ARIMA-family models on a series shaped by two
+disruptions: the 2020 pandemic and the 2021–2022 change in the service's scope and statistical
+definition. No model is best everywhere, but the pattern is systematic: ETS forecasts most
+accurately while the series is still settling after the break, and SARIMA overtakes it once the
+regime stabilises. The differenced ARIMAX tracks SARIMA closely, whereas the level-intervention
+model, by encoding the break as a permanent step, fits the past well but extrapolates poorly. The
+general lesson is that better in-sample fit from intervention dummies does not translate into
+better forecasts when the break is not a clean, one-off level shift.
+
+This pattern is consistent with the framework of Hyndman & Rostami-Tabar (2024), in which highly
+adaptive models absorb interruptions implicitly while structured ARIMA models recover their
+advantage as post-shift dynamics regularise. For practitioners producing operational forecasts on
+series with recent structural change, the implication is that the optimal forecasting model
+evolves with distance from the break: an adaptive specification is preferable during the
+transition, while a structured seasonal model becomes preferable once stability is re-established.
+
+Several limitations qualify these findings:
+
+- **Telephone channel only.** From March 2021 the service added WhatsApp and from September 2022
+  web chat, both catalogued separately and excluded from our series. As digital interactions grow,
+  the telephone count becomes an increasingly partial measure of help-seeking demand, and a
+  multi-channel framework will eventually be needed.
+- **Error variance.** The break-detection tests assume a stable error variance, but the residual
+  diagnostics show mild heteroskedasticity around the regime change (Section 4.4). Models that
+  estimate the conditional variance directly, such as a GARCH-type error process, would likely
+  produce better-calibrated prediction intervals.
+- **Extensions.** Natural next steps include disaggregating by caller-victim relationship and
+  adding external covariates such as media-coverage or search-volume indices, which prior work has
+  shown to carry predictive content for help-seeking demand (Gonzálvez-Gallego et al., 2024).
+
+Despite these limitations, the analysis demonstrates that careful treatment of structural breaks,
+combining pre-specified intervention rationale with formal break detection and rigorous
+out-of-sample validation, can produce forecasts of acceptable accuracy (MAPE below 1% on the log
+scale) for a public-policy series subject to substantial institutional change. The same
+methodological framework should be applicable to other helpline and public-service demand series
+confronting similar disruptions.
+
+## Bibliography {.unnumbered}
+
+- Gonzálvez-Gallego, N., Pérez-Cárceles, M. C., & Nieto-Torrejón, L. (2024). Do search queries
+  predict violence against women? A forecasting model based on Google Trends. *Journal of
+  Forecasting*, 43(5), 1607–1614.
+- Guerrero, V. M. (1993). Time-series analysis supported by power transformations. *Journal of
+  Forecasting*, 12(1), 37–48.
+- Hernandez-Zetina, S., Martin-Furones, A., Verdu-Candela, A., Martinez-Montes, C., &
+  Anquela-Julian, A. B. (2026). Developing a Predictive Model for Gender-Based Violence in Urban
+  Areas Using Open Data. *Geomatics*, 6(1), 1.
+- Hyndman, R. J., & Athanasopoulos, G. (2021). *Forecasting: Principles and Practice* (3rd ed.).
+  <https://otexts.com/fpp3/>
+- Hyndman, R. J., & Rostami-Tabar, B. (2024). Forecasting interrupted time series. *Journal of the
+  Operational Research Society*, 76(4), 790–803.
+- Kurniawan, Z., Tiaharyadini, R., Wibowo, A., & Rusdah. (2025). Trend Analysis and Prediction of
+  Violence Against Women and Children Cases in Jakarta Based on the Victim's Education Level Using
+  ARIMA and SARIMA Method. *Jurnal Sisfokom*, 14(2), 250–259.
+- Ng, S., & Perron, P. (1995). Unit Root Tests in ARMA Models with Data-Dependent Methods for the
+  Selection of the Truncation Lag. *Journal of the American Statistical Association*, 90(429),
+  268–281.
+- Observatorio Estatal de Violencia sobre la Mujer. (2026). Capítulo 5: 016 Servicio de
+  información y asesoramiento jurídico en materia de violencia contra las mujeres por razón de
+  género. In *XVIII Informe Anual del Observatorio Estatal de Violencia sobre la Mujer 2024*.
+- Perron, P. (1989). The Great Crash, the Oil Price Shock, and the Unit Root Hypothesis.
+  *Econometrica*, 57(6), 1361–1401.
+- Presidency of the Government of Spain. (2020, March 14). *Extraordinary Council of Ministers*.
+- Rahmayani, D., Lakulu, M. M., Panessai, I. Y., Mahdiyah, D., Fetriyah, U. H., Fazraningtyas,
+  W. A., & Husin. (2024). Prediction of sexual violence against women (SVAW) using machine
+  learning. *Journal of Hunan University (Natural Sciences)*, 51(3).
+- Sanz-Barbero, B., Linares, C., Vives-Cases, C., González, J. L., López-Ossorio, J. J., & Díaz, J.
+  (2018). Intimate partner violence in Madrid: a time series analysis (2008–2016). *Annals of
+  Epidemiology*, 28(9), 635–640.
+- Data: Instituto Canario de Estadística (ISTAC), *Llamadas pertinentes al servicio 016 según
+  persona que efectúa la llamada. España y provincias de Canarias por meses*, dataset
+  C00054A_000005, version 1.25, exported 17 May 2026.
+
+The full reference list is in the [paper](paper.pdf).
+
+## Appendix {.unnumbered}
+
+### A. Plots {#appendix-a .unnumbered}
+
+```{r}
+#| label: appendix-figure-1
+#| fig-height: 3.8
+#| fig-alt: "Seasonal subseries plot: twelve small panels, one for each month, each showing that month's calls across the years with a horizontal line at the month's mean. August has the highest mean and February the lowest."
+subseries <- calls |>
+  as_tibble() |>
+  mutate(year = year(time), month = factor(month.abb[month(time)], levels = month.abb))
+month_means <- subseries |> group_by(month) |> summarise(mean = mean(Calls))
+
+ggplot(subseries, aes(year, Calls)) +
+  geom_hline(data = month_means, aes(yintercept = mean), colour = blue, linewidth = 0.6) +
+  geom_line(colour = ink2, linewidth = 0.5) +
+  facet_wrap(~month, nrow = 1) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  scale_x_continuous(breaks = c(2012, 2024), labels = c("'12", "'24")) +
+  labs(x = NULL, y = "Number of calls") +
+  theme(strip.text = element_text(face = "plain", hjust = 0.5), panel.spacing.x = unit(4, "pt"))
+```
+
+::: figcap
+**Appendix figure 1,** *seasonal subseries plot of raw timeseries*
+:::
+
+```{r}
+#| label: appendix-figure-2
+#| fig-height: 7
+#| fig-alt: "Nine scatterplots of calls against their own value one to nine months earlier. The points lie close to the diagonal at lag 1 and spread out as the lag grows."
+lag_tbl <- bind_rows(lapply(1:9, function(k) {
+  tibble(lag = paste("lag", k), previous = dplyr::lag(calls$Calls, k), Calls = calls$Calls)
+})) |>
+  filter(!is.na(previous)) |>
+  mutate(lag = factor(lag, levels = paste("lag", 1:9)))
+thousands <- function(x) paste0(x / 1000, "k")
+
+ggplot(lag_tbl, aes(previous, Calls)) +
+  geom_abline(slope = 1, intercept = 0, colour = rule, linewidth = 0.4) +
+  geom_point(colour = blue, alpha = 0.45, size = 1.3) +
+  facet_wrap(~lag, ncol = 3) +
+  scale_x_continuous(labels = thousands, breaks = c(4000, 7000, 10000)) +
+  scale_y_continuous(labels = thousands, breaks = c(4000, 7000, 10000)) +
+  coord_equal() +
+  labs(x = "Calls, lagged", y = "Calls") +
+  theme(panel.grid.major.x = element_line(colour = hair, linewidth = 0.3))
+```
+
+::: figcap
+**Appendix figure 2,** *lag scatterplot of raw timeseries*
+:::
+
+```{r}
+#| label: residual-panel
+# Innovation residuals over time, their ACF and their distribution, for one model
+residual_panel <- function(model) {
+  res <- augment(fit |> select(all_of(model)))
+  bound <- 1.96 / sqrt(sum(!is.na(res$.innov)))
+  res_acf <- res |> ACF(.innov, lag_max = 24) |> as_tibble() |> mutate(lag = as.numeric(lag))
+  res <- res |> as_tibble() |> mutate(date = as.Date(time))
+
+  p_time <- ggplot(res, aes(date, .innov)) +
+    geom_hline(yintercept = 0, colour = rule, linewidth = 0.4) +
+    geom_line(colour = blue, linewidth = 0.55) +
+    scale_x_date(date_breaks = "2 years", date_labels = "%Y") +
+    labs(title = paste("Innovation residuals:", model), x = NULL, y = NULL)
+  p_acf <- ggplot(res_acf, aes(lag, acf)) +
+    geom_hline(yintercept = c(-bound, bound), colour = ink2, linewidth = 0.5, linetype = "42") +
+    geom_hline(yintercept = 0, colour = rule, linewidth = 0.4) +
+    geom_segment(aes(xend = lag, yend = 0), colour = blue, linewidth = 1.1) +
+    scale_x_continuous(breaks = c(6, 12, 18, 24)) +
+    labs(x = "Lag", y = "ACF") +
+    theme(axis.line.x = element_blank(), axis.ticks.x = element_blank())
+  p_hist <- ggplot(res, aes(.innov)) +
+    geom_histogram(bins = 30, fill = blue, colour = "white", linewidth = 0.3) +
+    labs(x = "Innovation residual", y = "Count")
+
+  grid::grid.newpage()
+  grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 2)))
+  print(p_time, vp = grid::viewport(layout.pos.row = 1, layout.pos.col = 1:2))
+  print(p_acf, vp = grid::viewport(layout.pos.row = 2, layout.pos.col = 1))
+  print(p_hist, vp = grid::viewport(layout.pos.row = 2, layout.pos.col = 2))
+}
+```
+
+```{r}
+#| label: appendix-figure-3
+#| fig-height: 5.4
+#| fig-alt: "Residual diagnostics for the SARIMA model: residuals over time centred on zero, an autocorrelation chart with bars inside the bounds, and a histogram that is roughly bell shaped."
+residual_panel("sarima")
+```
+
+::: figcap
+**Appendix figure 3,** *model residual diagnostics panel of Sarima*
+:::
+
+```{r}
+#| label: appendix-figure-4
+#| fig-height: 5.4
+#| fig-alt: "Residual diagnostics for the arimax_d1 model: residuals over time centred on zero, an autocorrelation chart with bars inside the bounds, and a histogram that is roughly bell shaped."
+residual_panel("arimax_d1")
+```
+
+::: figcap
+**Appendix figure 4,** *model residual diagnostics panel of Arimax_d1*
+:::
+
+```{r}
+#| label: appendix-figure-5
+#| fig-height: 5.4
+#| fig-alt: "Residual diagnostics for the ETS model: residuals over time centred on zero, an autocorrelation chart with bars inside the bounds, and a histogram that is roughly bell shaped."
+residual_panel("ets")
+```
+
+::: figcap
+**Appendix figure 5,** *model residual diagnostics panel of ETS*
+:::
+
+### B. Statistical Tests {#appendix-b .unnumbered}
+
+General-to-specific selection over the candidate interventions (Section 4.4): the general
+unrestricted model, its diagnostics, the search paths and the retained regressors.
+
+```{r}
+#| label: appendix-gets
+#| code-fold: false
+invisible(getsm(gum, t.pval = 0.05, info.method = "sc"))
+```
+
+### C. Tables {#appendix-c .unnumbered}
+
+```{r}
+#| label: table-1
+table1 <- glance(fit) |>
+  select(model = .model, sigma2, log_lik, AIC, AICc, BIC) |>
+  arrange(AICc)
+
+kable(table1, digits = 3)
+```
+
+::: figcap
+**Table 1.** *In sample model comparison, sorted by AICc*
+:::
+
+## Reproducibility {.unnumbered}
+
+This check stops the render if a result quoted in the paper is no longer reproduced.
+
+```{r}
+#| label: checks
+near <- function(x, target, tol) all(abs(x - target) <= tol)
+stopifnot(
+  nrow(raw) == 2896, ncol(raw) == 12, nrow(calls) == 181,
+  near(lambda_guerrero, 0.73, 0.005), near(range(lambda_sub), c(-0.90, 2.00), 0.005),
+  near(lambda_hat, 0.15, 0.001), near(lambda_ci, c(-0.44, 0.75), 0.001),
+  k_adf == 12, n_diffs$ndiffs == 1, n_diffs$nsdiffs == 0,
+  near(qlr_test$statistic, 28.27, 0.006), bp_pos == 119, format(break_row$time) == "2021 Jan",
+  setequal(names(coef(kept)), c("mconst", "ar1", "step_2022", "peak_aug2016", "covid_apr20")),
+  near(arch_p, 0.026, 0.0005),
+  spec[["ets"]] == "ETS(M,N,A)", spec[["sarima"]] == "ARIMA(1,1,1)(2,0,0)[12]",
+  near(window_rmse, c(0.098, 0.103, 0.114, 0.137, 0.102, 0.104), 0.0006),
+  table1$model == c("arimax_level", "arimax_d1", "sarima", "ets"),
+  near(table1$AICc, c(-277.968, -277.345, -269.953, 110.123), 0.001),
+  table2$model == c("sarima", "arimax_d1", "ets", "arimax_level"),
+  near(table2$RMSE, c(0.0981, 0.0989, 0.146, 0.192), 0.0006),
+  near(table2$MAE, c(0.0866, 0.0872, 0.118, 0.166), 0.0006),
+  near(table2$MAPE, c(0.944, 0.951, 1.28, 1.81), 0.006),
+  cv_accuracy$model == c("ets", "arimax_d1", "sarima", "arimax_level"),
+  near(cv_accuracy$RMSE, c(0.088, 0.103, 0.104, 0.145), 0.0006),
+  table3$model == c("arimax_d1", "arimax_level", "ets", "sarima"),
+  near(table3$early_stable, c(0.0807, 0.119, 0.0842, 0.0729), 0.0006),
+  near(table3$near_break, c(0.142, 0.186, 0.0960, 0.156), 0.0006),
+  near(table3$stable, c(0.0898, 0.132, 0.0851, 0.0887), 0.0006),
+  near(tests$p_value[1:2], c(0.74, 0.24), 0.006), tests$p_value[3] < 0.001,
+  near(point_range, c(9600, 10700), 50),
+  total_of("sarima") >= 121000, total_of("sarima") < 122000, near(total_of("ets"), 130000, 500)
+)
+cat("All results quoted in the paper are reproduced.\n")
+```
+
+```{r}
+#| label: session
+pkgs <- c("fpp3", "fable", "fabletools", "feasts", "tsibble", "urca", "strucchange", "gets",
+          "ggplot2", "dplyr", "readr", "knitr")
+tibble(Package = c("R", pkgs),
+       Version = c(paste(R.version$major, R.version$minor, sep = "."),
+                   sapply(pkgs, function(p) as.character(packageVersion(p))))) |>
+  kable()
+```

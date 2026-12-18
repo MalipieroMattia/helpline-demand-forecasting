@@ -1,0 +1,9 @@
+# Quarto and knitr working files
+/.quarto/
+analysis_files/
+analysis_cache/
+
+# R
+.Rhistory
+.RData
+.Rproj.user/
